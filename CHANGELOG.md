@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - MSRV is now Rust 1.99, and the crates use the 2024 edition
 - Upgraded dependencies, and replaced `rand` with `getrandom`
+- Replaced the unmaintained `chrono` with `jiff`: `Expr::Date`, `Expr::Datetime` and `Expr::Time` hold
+  `jiff::civil::Date`, `jiff::Timestamp` and `jiff::civil::Time`. A `Datetime` displays in RFC 3339,
+  e.g. `2026-12-18T10:00:00Z`, and dates are limited to the years -9999 to 9999
 - Invalid input in many functions returns a spreadsheet error instead of panicking, e.g. `EDATE`, `EOMONTH`, `RIGHT`, `MID`, `REPLACE`, `FINDB`, `SEARCHB`, `YEAR('2020')`, `REPT` with a huge count
 - `WEEKNUM` and `FILTERXML` are rejected as not implemented instead of panicking
 - Text after a complete formula is an error, e.g. `=1+1` used to return `1`

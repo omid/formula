@@ -13,8 +13,8 @@ edition = "2024"
 rust-version = "1.99"
 
 [dependencies]
-chrono = "0.4"
 getrandom = "0.4"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 pest = "2.7"
 pest_derive = "2.7"
 thiserror = "2.0"
@@ -27,3 +27,4 @@ reqwest = { version = "0.13", features = ["blocking"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "js"] }

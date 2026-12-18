@@ -76,7 +76,8 @@ This project is licensed under the MIT license. See the [LICENSE](LICENSE.md) fi
 pub mod error;
 mod parsers;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use jiff::Timestamp;
+use jiff::civil::{Date, Time};
 use pest::{Parser, iterators::Pair};
 use pest_derive::Parser;
 
@@ -93,9 +94,10 @@ pub struct Formula<'a> {
 /// `Expr` is the result of parsing a formula.
 #[derive(Debug, PartialEq, Clone, PartialOrd)]
 pub enum Expr {
-    Date(NaiveDate),
-    Datetime(DateTime<Utc>),
-    Time(NaiveTime),
+    Date(Date),
+    /// A UTC instant, e.g. from `NOW()`
+    Datetime(Timestamp),
+    Time(Time),
     Number(f64),
     String(String),
     Bool(bool),

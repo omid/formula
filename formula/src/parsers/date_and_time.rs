@@ -1,6 +1,8 @@
 use super::Result;
 use crate::{Expr, ExprError, Formula, Rule};
-use chrono::{Datelike, Months, NaiveDate, NaiveTime, TimeDelta, Timelike, Utc, Weekday};
+use jiff::civil::{Date, Time, Weekday};
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Span, Timestamp};
 use pest::iterators::Pair;
 
 /// Excel's limit for each argument of `TIME`
@@ -9,12 +11,12 @@ const MAX_TIME_PART: f64 = 32_767.0;
 impl Formula<'_> {
     #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
     pub(crate) fn parse_now(_pair: Pair<Rule>) -> Result<Expr> {
-        Ok(Expr::Datetime(Utc::now()))
+        Ok(Expr::Datetime(Timestamp::now()))
     }
 
     #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
     pub(crate) fn parse_today(_pair: Pair<Rule>) -> Result<Expr> {
-        Ok(Expr::Date(Utc::now().naive_utc().date()))
+        Ok(Expr::Date(Offset::UTC.to_datetime(Timestamp::now()).date()))
     }
 
     /// ref: <https://support.microsoft.com/en-us/office/weekday-function-60e44483-2ed1-439f-8bd0-e404c190949a>
@@ -26,14 +28,14 @@ impl Formula<'_> {
         let weekday = date.weekday();
         let weekday = match return_type {
             Expr::Number(return_type) => match return_type as u32 {
-                1 | 17 => weekday.number_from_sunday(),
-                2 | 11 => weekday.number_from_monday(),
-                3 => weekday.num_days_from_monday(),
-                12 => weekday.days_since(Weekday::Tue) + 1,
-                13 => weekday.days_since(Weekday::Wed) + 1,
-                14 => weekday.days_since(Weekday::Thu) + 1,
-                15 => weekday.days_since(Weekday::Fri) + 1,
-                16 => weekday.days_since(Weekday::Sat) + 1,
+                1 | 17 => weekday.to_sunday_one_offset(),
+                2 | 11 => weekday.to_monday_one_offset(),
+                3 => weekday.to_monday_zero_offset(),
+                12 => weekday.since(Weekday::Tuesday) + 1,
+                13 => weekday.since(Weekday::Wednesday) + 1,
+                14 => weekday.since(Weekday::Thursday) + 1,
+                15 => weekday.since(Weekday::Friday) + 1,
+                16 => weekday.since(Weekday::Saturday) + 1,
                 _ => return Ok(Expr::Error(ExprError::Number)),
             },
             _ => return Err(ExprError::Value),
@@ -66,7 +68,7 @@ impl Formula<'_> {
     // }
 
     pub(crate) fn parse_isoweeknum(pair: Pair<Rule>) -> Result<Expr> {
-        Self::parse_date_part(pair, |date| f64::from(date.iso_week().week()))
+        Self::parse_date_part(pair, |date| f64::from(date.iso_week_date().week()))
     }
 
     pub(crate) fn parse_second(pair: Pair<Rule>) -> Result<Expr> {
@@ -85,7 +87,7 @@ impl Formula<'_> {
         let mut args = pair.into_inner();
 
         match Self::get_formula(&mut args)? {
-            Expr::String(timestring) => Ok(Expr::Time(Self::timestring_to_naivetime(&timestring)?)),
+            Expr::String(timestring) => Ok(Expr::Time(Self::timestring_to_time(&timestring)?)),
             _ => Err(ExprError::Value),
         }
     }
@@ -94,7 +96,7 @@ impl Formula<'_> {
         let mut args = pair.into_inner();
 
         match Self::get_formula(&mut args)? {
-            Expr::String(datestring) => Ok(Expr::Date(Self::datestring_to_naivedate(&datestring)?)),
+            Expr::String(datestring) => Ok(Expr::Date(Self::datestring_to_date(&datestring)?)),
             _ => Err(ExprError::Value),
         }
     }
@@ -106,12 +108,7 @@ impl Formula<'_> {
             return Err(ExprError::Value);
         };
 
-        // the day before the first day of the next month
-        let date = date
-            .with_day(1)
-            .and_then(|date| Self::shift_months(date, num))
-            .and_then(|date| date.checked_add_months(Months::new(1)))
-            .and_then(|date| date.pred_opt());
+        let date = Self::shift_months(date, num).map(Date::last_of_month);
         Ok(date.map_or(Expr::Error(ExprError::Number), Expr::Date))
     }
 
@@ -135,7 +132,7 @@ impl Formula<'_> {
             (end_date, start_date) => {
                 let end_date = Self::to_date(end_date)?;
                 let start_date = Self::to_date(start_date)?;
-                end_date.signed_duration_since(start_date).num_days() as f64
+                f64::from(end_date.since(start_date).map_err(|_| ExprError::Value)?.get_days())
             }
         };
         Ok(Expr::Number(days))
@@ -168,9 +165,9 @@ impl Formula<'_> {
             return Ok(Expr::Error(ExprError::Number));
         }
 
-        NaiveTime::from_num_seconds_from_midnight_opt((seconds % 86_400.0) as u32, 0)
-            .map(Expr::Time)
-            .ok_or(ExprError::Value)
+        Ok(Expr::Time(
+            Time::midnight().wrapping_add(SignedDuration::from_secs(seconds as i64)),
+        ))
     }
 
     /// Like Excel, months and days overflow into the next or previous year and month,
@@ -184,64 +181,63 @@ impl Formula<'_> {
         let (Expr::Number(year), Expr::Number(month), Expr::Number(day)) = (year, month, day) else {
             return Err(ExprError::Value);
         };
-        let date = i32::try_from(year.trunc() as i64)
+        let date = i16::try_from(year.trunc() as i64)
             .ok()
-            .and_then(|year| NaiveDate::from_ymd_opt(year, 1, 1))
+            .and_then(|year| Date::new(year, 1, 1).ok())
             .and_then(|date| Self::shift_months(date, month.trunc() - 1.0))
-            .and_then(|date| date.checked_add_signed(TimeDelta::try_days((day.trunc() as i64).saturating_sub(1))?));
+            .and_then(|date| {
+                let days = Span::new().try_days((day.trunc() as i64).saturating_sub(1)).ok()?;
+                date.checked_add(days).ok()
+            });
         Ok(date.map_or(Expr::Error(ExprError::Number), Expr::Date))
     }
 
     /// Evaluates a function that takes one date
-    fn parse_date_part(pair: Pair<Rule>, part: impl FnOnce(NaiveDate) -> f64) -> Result<Expr> {
+    fn parse_date_part(pair: Pair<Rule>, part: impl FnOnce(Date) -> f64) -> Result<Expr> {
         let mut args = pair.into_inner();
         let date = Self::to_date(Self::get_formula(&mut args)?)?;
         Ok(Expr::Number(part(date)))
     }
 
     /// Evaluates a function that takes one time
-    fn parse_time_part(pair: Pair<Rule>, part: impl FnOnce(NaiveTime) -> f64) -> Result<Expr> {
+    fn parse_time_part(pair: Pair<Rule>, part: impl FnOnce(Time) -> f64) -> Result<Expr> {
         let mut args = pair.into_inner();
 
         let time = match Self::get_formula(&mut args)? {
             Expr::Time(time) => time,
-            Expr::Datetime(datetime) => datetime.time(),
-            Expr::String(time) => Self::timestring_to_naivetime(&time)?,
+            Expr::Datetime(datetime) => Offset::UTC.to_datetime(datetime).time(),
+            Expr::String(time) => Self::timestring_to_time(&time)?,
             _ => return Err(ExprError::Value),
         };
         Ok(Expr::Number(part(time)))
     }
 
     /// Accepts a date, a datetime or a `month/day/year` text
-    fn to_date(date: Expr) -> Result<NaiveDate> {
+    fn to_date(date: Expr) -> Result<Date> {
         match date {
             Expr::Date(date) => Ok(date),
-            Expr::Datetime(datetime) => Ok(datetime.date_naive()),
-            Expr::String(date) => Self::datestring_to_naivedate(&date),
+            Expr::Datetime(datetime) => Ok(Offset::UTC.to_datetime(datetime).date()),
+            Expr::String(date) => Self::datestring_to_date(&date),
             _ => Err(ExprError::Value),
         }
     }
 
-    fn datestring_to_naivedate(datestring: &str) -> Result<NaiveDate> {
-        NaiveDate::parse_from_str(datestring, "%m/%d/%Y").map_err(|_| ExprError::Value)
+    fn datestring_to_date(datestring: &str) -> Result<Date> {
+        Date::strptime("%m/%d/%Y", datestring).map_err(|_| ExprError::Value)
     }
 
     /// Accepts `hour:minute:second` and `hour:minute`
-    fn timestring_to_naivetime(timestring: &str) -> Result<NaiveTime> {
+    fn timestring_to_time(timestring: &str) -> Result<Time> {
         let timestring = timestring.trim_matches('\'').trim_matches('"');
-        NaiveTime::parse_from_str(timestring, "%H:%M:%S")
-            .or_else(|_| NaiveTime::parse_from_str(timestring, "%H:%M"))
+        Time::strptime("%H:%M:%S", timestring)
+            .or_else(|_| Time::strptime("%H:%M", timestring))
             .map_err(|_| ExprError::Value)
     }
 
     /// Moves `date` by whole `months`, keeping the day within the target month like Excel
-    fn shift_months(date: NaiveDate, months: f64) -> Option<NaiveDate> {
-        let shift = Months::new(u32::try_from(months.trunc().abs() as i64).ok()?);
-        if months < 0.0 {
-            date.checked_sub_months(shift)
-        } else {
-            date.checked_add_months(shift)
-        }
+    fn shift_months(date: Date, months: f64) -> Option<Date> {
+        date.checked_add(Span::new().try_months(months.trunc() as i64).ok()?)
+            .ok()
     }
 }
 
@@ -255,11 +251,11 @@ mod tests {
     fn test_parse_date_and_time_types() {
         let formula = Formula::new("=DATE(2020,2,3)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 2, 3).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 2, 3)));
 
         let formula = Formula::new("=DATE(YEAR('1/30/2020'),MONTH('1/30/2020'),DAY('1/30/2020'))".trim()).unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 1, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 1, 30)));
 
         let formula = Formula::new("=YEAR('1/30/2020')").unwrap();
         let value = formula.parse().unwrap();
@@ -275,7 +271,7 @@ mod tests {
 
         let formula = Formula::new("=DATEVALUE('1/30/2020')").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 1, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 1, 30)));
 
         let formula = Formula::new("=DAYS('3/30/2020', '1/30/2020')").unwrap();
         let value = formula.parse().unwrap();
@@ -291,39 +287,39 @@ mod tests {
 
         let formula = Formula::new("=EDATE('1/30/2020', 5)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 6, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 6, 30)));
 
         let formula = Formula::new("=EDATE(DATE(2020,8,25),27)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2022, 11, 25).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2022, 11, 25)));
 
         let formula = Formula::new("=EOMONTH('1/20/2020', 5)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 6, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 6, 30)));
 
         let formula = Formula::new("=EOMONTH(DATE(2020,8,31),27)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2022, 11, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2022, 11, 30)));
 
         let formula = Formula::new("=EOMONTH(DATE(2020,12,15),0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 12, 31).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 12, 31)));
 
         let formula = Formula::new("=EOMONTH(DATE(2020,1,15),-2)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2019, 11, 30).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2019, 11, 30)));
 
         let formula = Formula::new("=EDATE(DATE(2020,12,15),0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 12, 15).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 12, 15)));
 
         let formula = Formula::new("=EDATE(DATE(2020,11,15),2)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2021, 1, 15).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2021, 1, 15)));
 
         let formula = Formula::new("=EDATE(DATE(2020,3,31),-1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 2, 29).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 2, 29)));
 
         let formula = Formula::new("=HOUR('02:30:00')").unwrap();
         let value = formula.parse().unwrap();
@@ -357,19 +353,19 @@ mod tests {
 
         let formula = Formula::new("=TIME(2,30,0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Time(NaiveTime::from_hms_opt(2, 30, 0).unwrap()));
+        assert_eq!(value, Expr::Time(jiff::civil::time(2, 30, 0, 0)));
 
         let formula = Formula::new("=TIME(25,0,0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Time(NaiveTime::from_hms_opt(1, 0, 0).unwrap()));
+        assert_eq!(value, Expr::Time(jiff::civil::time(1, 0, 0, 0)));
 
         let formula = Formula::new("=TIME(1,90,0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Time(NaiveTime::from_hms_opt(2, 30, 0).unwrap()));
+        assert_eq!(value, Expr::Time(jiff::civil::time(2, 30, 0, 0)));
 
         let formula = Formula::new("=TIME(1,-30,0.9)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Time(NaiveTime::from_hms_opt(0, 30, 0).unwrap()));
+        assert_eq!(value, Expr::Time(jiff::civil::time(0, 30, 0, 0)));
 
         let formula = Formula::new("=TIME(-1,30,0)").unwrap();
         let value = formula.parse().unwrap();
@@ -384,31 +380,31 @@ mod tests {
 
         let formula = Formula::new("=DATE(2020,13,1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2021, 1, 1).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2021, 1, 1)));
 
         let formula = Formula::new("=DATE(2020,0,1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2019, 12, 1).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2019, 12, 1)));
 
         let formula = Formula::new("=DATE(2020,-13,1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2018, 11, 1).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2018, 11, 1)));
 
         let formula = Formula::new("=DATE(2020,1,0)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2019, 12, 31).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2019, 12, 31)));
 
         let formula = Formula::new("=DATE(2020,3,-1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 2, 28).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 2, 28)));
 
         let formula = Formula::new("=DATE(2020,2,30)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 3, 1).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 3, 1)));
 
         let formula = Formula::new("=DATE(2020.9,0.5,1.9)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2019, 12, 1).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2019, 12, 1)));
 
         let formula = Formula::new("=DATE(1e10,1,1)").unwrap();
         let value = formula.parse().unwrap();
@@ -427,7 +423,7 @@ mod tests {
 
         let formula = Formula::new("=TIMEVALUE('02:30:00')").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Time(NaiveTime::from_hms_opt(2, 30, 0).unwrap()));
+        assert_eq!(value, Expr::Time(jiff::civil::time(2, 30, 0, 0)));
 
         // 2020-01-01 is a Wednesday
         let formula = Formula::new("=WEEKDAY(DATE(2020,1,1))").unwrap();
@@ -457,15 +453,15 @@ mod tests {
 
         let formula = Formula::new("=EDATE(DATE(2020,1,15),-1)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2019, 12, 15).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2019, 12, 15)));
 
         let formula = Formula::new("=EDATE(DATE(2020,1,31),1.9)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 2, 29).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 2, 29)));
 
         let formula = Formula::new("=EOMONTH(DATE(2020,1,15),-0.5)").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Date(NaiveDate::from_ymd_opt(2020, 1, 31).unwrap()));
+        assert_eq!(value, Expr::Date(jiff::civil::date(2020, 1, 31)));
 
         let formula = Formula::new("=EDATE(DATE(2020,1,15),1e20)").unwrap();
         assert_eq!(formula.parse().unwrap(), Expr::Error(ExprError::Number));
@@ -501,6 +497,9 @@ mod tests {
 
         let formula = Formula::new("=MONTH(TODAY())").unwrap();
         let value = formula.parse().unwrap();
-        assert_eq!(value, Expr::Number(f64::from(Utc::now().month())));
+        assert_eq!(
+            value,
+            Expr::Number(f64::from(Offset::UTC.to_datetime(Timestamp::now()).month()))
+        );
     }
 }
