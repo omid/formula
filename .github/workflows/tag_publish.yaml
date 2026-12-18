@@ -14,7 +14,7 @@ jobs:
       with:
         toolchain: stable
         override: true
-    - uses: katyo/publish-crates@v2
-      with:
-        path: './formula'
-        registry-token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    # formula-wasm is only published to npm
+    - run: cargo publish -p formula
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
